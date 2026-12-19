@@ -220,6 +220,38 @@ def test_mini_parser_aot_through_scalar_raises(no_toml_lib):
         core._mini_parse_toml('a = 5\n[[a.b]]\nx = 1\n')
 
 
+# --- mini parser: string escapes ----------------------------------------------
+
+
+def test_toml_unquote_basic_string_escapes():
+    # Basic (double-quoted) strings honour the escapes a config file uses:
+    # \n, \t, \" and \\ are decoded; anything else stays verbatim.
+    assert core._toml_unquote('"a\\nb"') == "a\nb"
+    assert core._toml_unquote('"a\\tb"') == "a\tb"
+    assert core._toml_unquote('"say \\"hi\\""') == 'say "hi"'
+    assert core._toml_unquote('"c:\\\\new"') == "c:\\new"
+    assert core._toml_unquote('"\\q"') == "\\q"
+
+
+def test_toml_unquote_literal_string_no_escapes():
+    # Literal (single-quoted) strings take everything verbatim: a backslash
+    # is just a backslash, no escape decoding.
+    assert core._toml_unquote("'a\\nb'") == "a\\nb"
+    assert core._toml_unquote("'c:\\\\new'") == "c:\\\\new"
+
+
+def test_toml_unquote_unterminated_raises():
+    with pytest.raises(ConfigError, match="invalid TOML string"):
+        core._toml_unquote('"unterminated')
+
+
+def test_mini_parser_comment_strip_respects_escaped_quotes(no_toml_lib):
+    # The line-level comment stripper tracks quote state, so a '#' inside a
+    # string after an escaped quote is not mistaken for a comment start.
+    doc = core._mini_parse_toml('s = "a\\"#b" # real comment\n')
+    assert doc == {"s": 'a"#b'}
+
+
 # --- CLI ---------------------------------------------------------------------
 
 
