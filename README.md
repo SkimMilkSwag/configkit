@@ -34,6 +34,24 @@ and dotted keys), comments, and scalar/inline-array values (comma-splitting
 respects quotes, so `"x,y"` stays one item). Datetimes and multi-line strings
 raise a clear `ConfigError` from the mini-parser; on 3.11+ the full spec works.
 
+The mini-parser's TOML subset in one example — every form below loads on any
+supported Python, with or without tomllib/tomli installed:
+
+```toml
+host = "example.internal"          # basic string (escapes like \n decoded)
+literal = 'raw\path'               # literal string (no escape decoding)
+ports = [80, 443]                  # inline array of ints
+names = ["web,api", "batch"]       # comma inside quotes stays one item
+
+[db]                               # table header (dotted paths allowed: [a.b])
+user = "app"
+
+[[workers]]                        # array-of-tables: one dict per header
+name = "alpha"
+[[workers]]
+name = "beta"
+```
+
 ## Usage
 
 ```python
