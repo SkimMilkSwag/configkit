@@ -29,9 +29,10 @@ pip install .[toml]      # + tomli for TOML on Python 3.10 and earlier
 TOML parsing uses `tomllib` from the stdlib on Python 3.11+, `tomli` (the
 `toml` extra) on 3.8-3.10, and falls back to a built-in mini-parser that
 covers the subset config files actually need — `[table]` headers (including
-dotted paths), key = value lines (bare, quoted and dotted keys), comments,
-and scalar/inline-array values. Datetimes and multi-line strings raise a
-clear `ConfigError` from the mini-parser; on 3.11+ the full spec works.
+dotted paths), `[[array-of-tables]]` headers, key = value lines (bare, quoted
+and dotted keys), comments, and scalar/inline-array values (comma-splitting
+respects quotes, so `"x,y"` stays one item). Datetimes and multi-line strings
+raise a clear `ConfigError` from the mini-parser; on 3.11+ the full spec works.
 
 ## Usage
 

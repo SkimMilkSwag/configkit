@@ -168,6 +168,58 @@ def test_loads_toml_via_miniparser_end_to_end(no_toml_lib):
     assert cfg.db.pool_size == 15
 
 
+# --- mini parser: quote-aware arrays and [[array-of-tables]] -----------------
+
+
+def test_mini_parser_array_split_respects_quotes(no_toml_lib):
+    # A comma inside a quoted item must NOT split the array: the old
+    # depth-only scan cut ["x,y", "z"] into two broken items.
+    doc = core._mini_parse_toml('a = ["x,y", "z"]\nb = ["p,q,r"]\n')
+    assert doc == {"a": ["x,y", "z"], "b": ["p,q,r"]}
+
+
+def test_mini_parser_array_of_tables(no_toml_lib):
+    # [[items]] headers append a new dict per occurrence; keys after a header
+    # land in the most recently opened table.
+    doc = core._mini_parse_toml(
+        '[[items]]\nname = "a"\n[[items]]\nname = "b"\n'
+    )
+    assert doc == {"items": [{"name": "a"}, {"name": "b"}]}
+
+
+def test_mini_parser_array_of_tables_dotted_path(no_toml_lib):
+    # Implicit super-tables are created along the path (TOML allows
+    # [[db.hosts]] before any [db] header).
+    doc = core._mini_parse_toml(
+        '[[db.hosts]]\nhost = "h1"\n[[db.hosts]]\nhost = "h2"\n'
+    )
+    assert doc == {"db": {"hosts": [{"host": "h1"}, {"host": "h2"}]}}
+
+
+def test_mini_parser_array_of_tables_nested(no_toml_lib):
+    # An [[a.b]] header inside an open [[a]] descends into a's last dict.
+    doc = core._mini_parse_toml('[[a]]\nx = 1\n[[a.b]]\ny = 2\n')
+    assert doc == {"a": [{"x": 1, "b": [{"y": 2}]}]}
+
+
+def test_mini_parser_normal_table_closes_open_aot(no_toml_lib):
+    # After [other] opens, its keys belong to that table — not to the last
+    # AOT dict still open above it.
+    doc = core._mini_parse_toml('[[items]]\nname = "a"\n[other]\nk = 1\n')
+    assert doc == {"items": [{"name": "a"}], "other": {"k": 1}}
+
+
+def test_mini_parser_aot_header_collides_with_value(no_toml_lib):
+    with pytest.raises(ConfigError) as exc:
+        core._mini_parse_toml('items = 5\n[[items]]\nname = "x"\n')
+    assert "line 2" in str(exc.value)
+
+
+def test_mini_parser_aot_through_scalar_raises(no_toml_lib):
+    with pytest.raises(ConfigError, match="non-table"):
+        core._mini_parse_toml('a = 5\n[[a.b]]\nx = 1\n')
+
+
 # --- CLI ---------------------------------------------------------------------
 
 

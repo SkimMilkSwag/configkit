@@ -150,8 +150,9 @@ def _read_source(path: str) -> str:
 # Python 3.11+ ships tomllib in the stdlib; earlier interpreters (this box is
 # 3.10) use tomli, which has the same API and is already installed here. When
 # neither is available we fall back to a small built-in parser that covers the
-# TOML subset config files actually need: [table] headers, bare keys, quoted
-# strings, integers, floats, booleans, inline arrays, and dotted-key nesting.
+# TOML subset config files actually need: [table] headers, [[array-of-tables]]
+# headers, bare keys, quoted strings, integers, floats, booleans, inline
+# arrays (quote-aware comma splitting), and dotted-key nesting.
 
 
 def _toml_lib() -> Optional[ModuleType]:
@@ -208,7 +209,22 @@ def _toml_parse_value(token: str) -> Any:
         parts: List[str] = []
         depth = 0
         current = ""
+        # Track quote state while splitting so a comma *inside* a string item
+        # ("x,y") does not split the array — the depth guard alone would let
+        # it through and produce two broken items.
+        in_str: Optional[str] = None
         for ch in inner:
+            if in_str is not None:
+                current += ch
+                if ch == "\\" and in_str == '"':
+                    continue  # next char is consumed verbatim below
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                current += ch
+                continue
             if ch == "[":
                 depth += 1
             elif ch == "]":
@@ -252,6 +268,10 @@ def _mini_parse_toml(text: str) -> Dict[str, Any]:
     """Parse the TOML subset config files use (see module comment above)."""
     doc: Dict[str, Any] = {}
     table_parts: List[str] = []
+    # When an [[array-of-tables]] header opens, keys that follow belong to the
+    # LAST dict in that list. _aot_last points at (container-doc, path-to-list)
+    # so the key-writing code below can resolve it; None for normal tables.
+    _aot_last: Optional[Tuple[Dict[str, Any], List[str]]] = None
     for lineno, raw in enumerate(text.splitlines(), start=1):
         # strip comments outside of strings: a '#' starts a comment when it is
         # at line start (after whitespace) or follows whitespace and is not
@@ -291,13 +311,18 @@ def _mini_parse_toml(text: str) -> Dict[str, Any]:
             if any(not p for p in key_parts):
                 raise ConfigError(f"line {lineno}: empty segment in key")
             value = _toml_parse_value(value_part.strip())
-            # keys are placed into the currently-open table (empty at top level)
-            target: Dict[str, Any] = doc
-            for part in table_parts:
-                nxt = target.get(part)
-                if not isinstance(nxt, dict):
-                    raise ConfigError(f"line {lineno}: key path passes through non-table")
-                target = nxt
+            # keys are placed into the currently-open table (empty at top
+            # level). After an [[array-of-tables]] header they go into the
+            # LAST dict of that list instead.
+            if _aot_last is not None:
+                target = _resolve_aot_target(doc, _aot_last[1])
+            else:
+                target = doc
+                for part in table_parts:
+                    nxt = target.get(part)
+                    if not isinstance(nxt, dict):
+                        raise ConfigError(f"line {lineno}: key path passes through non-table")
+                    target = nxt
             # Pre-walk the key path BEFORE writing anything: an implicit
             # super-table is legal (a.b.c = 1 before any [a] header), but the
             # whole path must be walkable — a.b = 1 then a.c.d = 2 walks
@@ -325,8 +350,38 @@ def _mini_parse_toml(text: str) -> Dict[str, Any]:
             name = stripped[1:-1].strip()
             if not name:
                 raise ConfigError(f"line {lineno}: empty table header")
+            # [[items]] style headers declare an *array of tables*: each
+            # occurrence appends a new dict to the list at that path. A
+            # single-bracket [a.b] header instead walks/creates nested dicts.
+            if name.startswith("[") and name.endswith("]"):
+                aot_name = name[1:-1].strip()
+                if not aot_name:
+                    raise ConfigError(f"line {lineno}: empty array-of-tables header")
+                table_parts = [p.strip() for p in aot_name.split(".")]
+                if any(not p for p in table_parts):
+                    raise ConfigError(f"line {lineno}: empty segment in table header")
+                # Implicit super-tables are created along the path (TOML
+                # allows [[db.hosts]] before any [db] header), and passing
+                # through an open AOT list descends into its last dict.
+                cur = _walk_parent(doc, table_parts)
+                leaf = table_parts[-1]
+                existing = cur.get(leaf)
+                if existing is None:
+                    cur[leaf] = [{}]
+                elif isinstance(existing, list):
+                    existing.append({})
+                else:
+                    raise ConfigError(
+                        f"line {lineno}: array-of-tables header {name!r} collides with a value"
+                    )
+                # Keys after the header land in the *last* table of the array.
+                _aot_last = (doc, table_parts)
+                continue
             # [a.b.c] style headers are dotted paths; bare single names too
             table_parts = [p.strip() for p in name.split(".")]
+            # A normal table header closes any open array-of-tables: keys
+            # below belong to this table, not to the last AOT dict.
+            _aot_last = None
             cur = doc
             for part in table_parts:
                 if not part:
@@ -343,6 +398,51 @@ def _mini_parse_toml(text: str) -> Dict[str, Any]:
         # leftover non-empty line that is neither key=value nor a [table]
         raise ConfigError(f"line {lineno}: expected key = value or [table], got {stripped!r}")
     return doc
+
+
+def _walk_parent(doc: Dict[str, Any], parts: List[str]) -> Dict[str, Any]:
+    """Walk ``parts[:-1]`` from ``doc``, creating dicts as needed.
+
+    List-aware: passing through a key whose value is a list (an open
+    [[array-of-tables]]) descends into that list's LAST dict — the table
+    currently open under it. Returns the dict at ``parts[:-1]``; raises
+    ConfigError when a path segment holds a scalar where a table was needed.
+    """
+    cur: Any = doc
+    for part in parts[:-1]:
+        nxt = cur.get(part) if isinstance(cur, dict) else None
+        if nxt is None:
+            assert isinstance(cur, dict)
+            cur[part] = {}
+            nxt = cur[part]
+        elif isinstance(nxt, list):
+            if not nxt or not isinstance(nxt[-1], dict):
+                raise ConfigError(f"array-of-tables {part!r} has no open table")
+            nxt = nxt[-1]
+        elif not isinstance(nxt, dict):
+            raise ConfigError(f"key path passes through non-table ({part!r})")
+        cur = nxt
+    assert isinstance(cur, dict)
+    return cur
+
+
+def _resolve_aot_target(doc: Dict[str, Any], parts: List[str]) -> Dict[str, Any]:
+    """Return the LAST dict of the list at ``parts`` (open AOT table).
+
+    Used by the key-writing code after an [[array-of-tables]] header: keys
+    that follow belong to the most recently opened table in that list. The
+    list is guaranteed to exist with at least one dict by the header handler
+    that set ``_aot_last``; anything else along the path is a structural
+    error reported here as ConfigError.
+    """
+    parent = _walk_parent(doc, parts)
+    leaf = parent.get(parts[-1])
+    if not isinstance(leaf, list) or not leaf:
+        raise ConfigError(f"array-of-tables {parts[-1]!r} has no open table")
+    last = leaf[-1]
+    if not isinstance(last, dict):
+        raise ConfigError(f"array-of-tables {parts[-1]!r} holds a non-table entry")
+    return last
 
 
 def _parse_toml(text: str) -> Dict[str, Any]:
